@@ -27,7 +27,7 @@ let protectedData = !!loaded.protected;
 let externalChanged = false;
 let dataState = protectedData ? 'protected' : loaded.session ? 'saved' : loaded.ok ? 'tab' : 'failed';
 let dataMessage = loaded.message || '';
-let saveTicket = 0, viewTicket = 0, fileTicket = 0;
+let saveTicket = 0, viewTicket = 0, fileTicket = 0, copyTicket = 0;
 let saveQueue = Promise.resolve();
 let navObserver;
 const say = message => { $('#status').textContent = message; };
@@ -88,11 +88,23 @@ async function clearOwnedData() {
   const clearing = saveQueue.then(async () => {
     if (protectedData || externalChanged) return { ok: false, kept: true };
     let result;
-    try { result = await storageLock(() => clearLocal(() => localStorage, localRaw)); }
+    try {
+      // A tab-only session may have nothing to delete, including in browsers
+      // without Web Locks. Reading an absent key needs no lock or mutation.
+      const current = localRaw === null ? loadLocal() : null;
+      result = current?.ok && current.raw === null ? { ok: true, raw: null }
+        : await storageLock(() => clearLocal(() => localStorage, localRaw));
+    }
     catch { result = { ok: false, message: 'The saved copy could not be deleted. It may remain on this device.' }; }
+    // A storage event can arrive after the lock callback but before its promise
+    // settles. Keep the newer conflict/protection notice and paused consent.
+    if (result.ok) localRaw = result.raw;
+    if (protectedData || externalChanged) return result;
     observeWrite(result);
     if (!result.ok && !result.conflict && !result.protected) dataState = 'delete-failed';
-    if (result.ok) dataState = 'tab';
+    // The user may opt back in while this deletion waits for the lock. Its
+    // queued replacement write still needs an honest pending-save status.
+    if (result.ok) dataState = session.remember ? 'saving' : 'tab';
     return result;
   });
   saveQueue = clearing.then(() => {}, () => {});
@@ -177,6 +189,9 @@ function renderSetup() {
 }
 async function openResult(event) {
   const file = event.target.files?.[0]; if (!file) return;
+  // Keep the File while releasing the picker selection. After cancelling the
+  // replacement dialog, choosing this same file must still fire a new change.
+  event.target.value = '';
   const request = ++fileTicket, view = viewTicket;
   clearError();
   try {
@@ -189,7 +204,7 @@ async function openResult(event) {
     else apply();
   } catch (error) {
     if (request !== fileTicket || view !== viewTicket) return;
-    fail(error.message); event.target.value = '';
+    fail(error.message);
   }
 }
 
@@ -260,15 +275,17 @@ function readingNav(revealed) {
     }));
 }
 async function copyOutput(kind) {
-  const ticket = viewTicket;
+  const ticket = viewTicket, request = ++copyTicket;
   const text = kind === 'answer' ? preferredAnswer(session) : decisionNote(session);
   const label = kind === 'answer' ? 'Preferred answer' : 'Decision note';
   try {
     if (!navigator.clipboard?.writeText) throw new Error('Clipboard unavailable');
     await navigator.clipboard.writeText(text);
-    if (ticket === viewTicket) say(`${label} copied. Review it before sharing; it may contain private text.`);
+    if (ticket !== viewTicket || request !== copyTicket) return;
+    $('#copy-fallback').hidden = true; $('#copy-text').value = '';
+    say(`${label} copied. Review it before sharing; it may contain private text.`);
   } catch {
-    if (ticket !== viewTicket) return;
+    if (ticket !== viewTicket || request !== copyTicket) return;
     $('#copy-fallback').hidden = false; $('#copy-label').textContent = `${label} — select and copy`;
     $('#copy-text').value = text; $('#copy-text').focus(); $('#copy-text').select();
     say('Automatic copy is unavailable. The full plain text is selected below; use your device’s Copy command.');
@@ -342,6 +359,9 @@ function render(focus = false) {
 }
 let pendingAction = null;
 function confirmAction(title, description, button, action) {
+  // A file selected before this choice must not replace the dialog's action or
+  // surface a stale read error while the user is deciding (or after cancelling).
+  ++fileTicket;
   $('#reset-heading').textContent = title; $('#reset-description').textContent = description;
   $('#confirm-reset').textContent = button; pendingAction = action; $('#reset-dialog').showModal();
 }
@@ -380,7 +400,9 @@ window.addEventListener('storage', event => {
   if (event.key !== STORAGE_KEY && event.key !== null) return;
   try { if (event.storageArea !== localStorage) return; } catch { return; }
   const current = loadLocal();
-  if (current.ok && current.raw === localRaw) return;
+  // A protected record may have been replaced with our original snapshot (or
+  // removed). Equal bytes do not mean the protection state is still current.
+  if (current.ok && current.raw === localRaw && !protectedData) return;
   // Never re-render, replace the draft, steal focus or silently accept another tab's data.
   ++saveTicket; session.remember = false; externalChanged = true;
   protectedData = !!current.protected;
@@ -394,9 +416,32 @@ window.addEventListener('beforeunload', event => {
 render();
 if (loaded.message) say(loaded.message);
 else if (loaded.session) say('Restored the comparison you chose to save on this device.');
+let offlineTicket = 0;
+async function checkOfflineShell(worker) {
+  const ticket = ++offlineTicket;
+  $('#offline-status').textContent = 'Checking offline app…';
+  let available = false;
+  try {
+    available = await new Promise(resolve => {
+      const channel = new MessageChannel();
+      const finish = value => { clearTimeout(timeout); channel.port1.close(); channel.port2.close(); resolve(value); };
+      const timeout = setTimeout(() => finish(false), 3000);
+      channel.port1.onmessage = event => finish(event.data?.type === 'answer-lens-shell-status' && event.data.available === true);
+      channel.port1.onmessageerror = () => finish(false);
+      try { worker.postMessage({ type: 'answer-lens-shell-status' }, [channel.port2]); }
+      catch { finish(false); }
+    });
+  } catch { /* The tab remains usable without worker messaging support. */ }
+  if (ticket === offlineTicket) $('#offline-status').textContent = available
+    ? `Offline app ready · v${VERSION}` : 'Offline cache unavailable · keep this tab open';
+}
 if ('serviceWorker' in navigator) {
+  navigator.serviceWorker.addEventListener('controllerchange', () => checkOfflineShell(navigator.serviceWorker.controller));
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden && navigator.serviceWorker.controller) checkOfflineShell(navigator.serviceWorker.controller);
+  });
   navigator.serviceWorker.register('./sw.js').then(async () => {
-    await navigator.serviceWorker.ready;
-    $('#offline-status').textContent = `Offline app ready · v${VERSION}`;
+    const registration = await navigator.serviceWorker.ready;
+    await checkOfflineShell(registration.active);
   }).catch(() => { $('#offline-status').textContent = 'Offline cache unavailable · keep this tab open'; });
 } else $('#offline-status').textContent = 'Offline cache unsupported · keep this tab open';

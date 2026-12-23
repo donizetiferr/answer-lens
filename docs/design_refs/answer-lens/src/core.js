@@ -21,7 +21,24 @@ function text(value, max, name, required = false) {
   return value;
 }
 function iso(value) {
-  return typeof value === 'string' && /^\d{4}-\d{2}-\d{2}T/.test(value) && Number.isFinite(Date.parse(value));
+  if (typeof value !== 'string') return false;
+  // An explicit zone makes exported chronology independent of the reader's
+  // device. Date.parse alone silently normalizes impossible days into March.
+  const parts = /^(\d{4})-(\d{2})-(\d{2})T.*(?:Z|[+-]\d{2}:?\d{2})$/.exec(value);
+  if (!parts || !Number.isFinite(Date.parse(value))) return false;
+  const [, yearText, monthText, dayText] = parts;
+  const year = Number(yearText), month = Number(monthText), day = Number(dayText);
+  const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+  const days = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+  return day >= 1 && day <= days[month - 1];
+}
+function atOrAfter(value, reference) {
+  const difference = Date.parse(value) - Date.parse(reference);
+  if (difference !== 0) return difference > 0;
+  // Date.parse truncates fractional seconds after three digits. Preserve the
+  // extra precision we accept on import, including equivalent zone spellings.
+  const remainder = stamp => (stamp.match(/\.(\d+)(?:Z|[+-]\d{2}:?\d{2})$/)?.[1].slice(3) || '').replace(/0+$/, '');
+  return remainder(value) >= remainder(reference);
 }
 export function emptySession() {
   return { version: 2, phase: 'setup', remember: false, synthetic: false, question: '',
@@ -32,11 +49,11 @@ export function validateInputs(session) {
   requireThat(isObject(session), 'A comparison is required.');
   text(session.question, LIMITS.question, 'Your question', true);
   requireThat(Array.isArray(session.inputs) && session.inputs.length === 2, 'Two answers are required.');
-  session.inputs.forEach((input, index) => {
+  for (const [index, input] of session.inputs.entries()) {
     requireThat(isObject(input), 'Each answer must include text.');
     text(input.text, LIMITS.answer, `Answer ${index + 1}`, true);
     text(input.origin, LIMITS.origin, `Source ${index + 1}`);
-  });
+  }
   return true;
 }
 export function orderingFromSeed(seed) {
@@ -73,7 +90,7 @@ export function lockAndReveal(session, verdict, note = '', now = new Date().toIS
   validateSession(session);
   requireThat(['A', 'B', 'tie', 'neither'].includes(verdict), 'Choose your verdict before revealing the sources.');
   text(note, LIMITS.note, 'Your note');
-  requireThat(iso(now) && Date.parse(now) >= Date.parse(session.randomization.assignedAt), 'The lock time must not precede the comparison.');
+  requireThat(iso(now) && atOrAfter(now, session.randomization.assignedAt), 'The lock time must not precede the comparison.');
   return { ...copy(session), phase: 'revealed', verdict, note, lockedAt: now };
 }
 // The only data projection used to render the blind UI: deliberately omits origins,
@@ -95,7 +112,7 @@ export function validateSession(raw) {
   requireThat(Array.isArray(raw.inputs) && raw.inputs.length === 2, 'Invalid answer pair.');
   const next = emptySession();
   Object.assign(next, { phase: raw.phase, remember: raw.remember, synthetic: raw.synthetic, question: raw.question });
-  next.inputs = raw.inputs.map(input => {
+  next.inputs = Array.from(raw.inputs, input => {
     requireThat(isObject(input), 'Invalid answer.');
     return { origin: text(input.origin, LIMITS.origin, 'Source'), text: text(input.text, LIMITS.answer, 'Answer') };
   });
@@ -115,10 +132,10 @@ export function validateSession(raw) {
     const r = raw.randomization;
     requireThat(isObject(r) && r.algorithm === ALGORITHM && iso(r.assignedAt), 'Invalid randomization record.');
     const expected = orderingFromSeed(r.seed);
-    requireThat(Array.isArray(r.order) && r.order.length === 2 && r.order.every((value, i) => value === expected[i]), 'The recorded order does not match the seed.');
+    requireThat(Array.isArray(r.order) && r.order.length === 2 && expected.every((value, i) => value === r.order[i]), 'The recorded order does not match the seed.');
     next.randomization = { algorithm: ALGORITHM, seed: r.seed, order: expected, assignedAt: r.assignedAt };
     if (raw.phase === 'revealed') {
-      requireThat(next.verdict !== null && iso(raw.lockedAt) && Date.parse(raw.lockedAt) >= Date.parse(r.assignedAt), 'The result needs a locked verdict and valid lock time.');
+      requireThat(next.verdict !== null && iso(raw.lockedAt) && atOrAfter(raw.lockedAt, r.assignedAt), 'The result needs a locked verdict and valid lock time.');
       next.lockedAt = raw.lockedAt;
     } else requireThat(raw.lockedAt === null, 'A blind comparison cannot have a lock time.');
   }
@@ -133,7 +150,8 @@ export function resultObject(session) {
 }
 export const exportResult = session => JSON.stringify(resultObject(session), null, 2);
 export function importResult(json) {
-  requireThat(typeof json === 'string' && json.length <= LIMITS.json, 'Result file is too large.');
+  requireThat(typeof json === 'string' && json.length <= LIMITS.json &&
+    new TextEncoder().encode(json).byteLength <= LIMITS.json, 'Result file is too large.');
   let data; try { data = JSON.parse(json); } catch { throw new Error('This is not valid JSON.'); }
   requireThat(isObject(data) && ['answer-lens-result/1', 'answer-lens-result/2'].includes(data.schema) && data.assessment === 'human-self-report', 'This is not an Answer Lens result.');
   const session = data.schema === 'answer-lens-result/1' ? migrateV1(data.comparison) : validateSession(data.comparison);

@@ -53,6 +53,19 @@ test('input lengths and types are validated', () => {
   const session = demoSession(); session.inputs[1].text = 42;
   assert.throws(() => beginBlind(session, { seed: 0, now: time }), /text/);
 });
+test('holes cannot stand in for required answers or recorded shuffle positions', () => {
+  for (const index of [0, 1]) {
+    const draft = demoSession(); delete draft.inputs[index];
+    assert.throws(() => beginBlind(draft, { seed: 0, now: time }), /answer/i);
+    for (const phase of [emptySession(), blind(), result()]) {
+      delete phase.inputs[index];
+      assert.throws(() => validateSession(phase), /answer/i);
+      if (phase.phase === 'revealed') assert.throws(() => exportResult(phase), /answer/i);
+    }
+    const session = blind(); delete session.randomization.order[index];
+    assert.throws(() => validateSession(session), /order/);
+  }
+});
 test('empty source names are allowed and only get a fallback after reveal', () => {
   let session = rated(); session.inputs.forEach(input => { input.origin = ''; });
   assert.ok(!('origin' in comparisonView(session).answers[0]));
@@ -92,6 +105,49 @@ test('timestamps and note lengths are checked', () => {
   assert.throws(() => lockAndReveal(rated(), 'A', '', '2025-01-01T00:00:00.000Z'));
   assert.throws(() => lockAndReveal(rated(), 'A', 'x'.repeat(LIMITS.note + 1), later));
 });
+test('timestamps reject normalized calendar dates and timezone-dependent local times', () => {
+  for (const invalid of ['2026-02-29T04:00:00.000Z', '2026-02-30T04:00:00.000Z',
+    '2026-04-31T04:00:00.000Z', '2026-09-21T04:00:00.000']) {
+    assert.throws(() => beginBlind(demoSession(), { seed: 0, now: invalid }), /timestamp/, invalid);
+    const imported = JSON.parse(exportResult(result()));
+    imported.comparison.randomization.assignedAt = '2020-01-01T00:00:00Z';
+    imported.comparison.lockedAt = invalid;
+    assert.throws(() => importResult(JSON.stringify(imported)), /lock time/, invalid);
+    const saved = blind(); saved.randomization.assignedAt = invalid;
+    assert.throws(() => validateSession(saved), /randomization/, invalid);
+  }
+});
+test('timestamp validation preserves leap days and explicit timezone offsets', () => {
+  for (const valid of ['2024-02-29T04:00:00.000Z', '2000-02-29T04:00:00Z',
+    '2026-09-21T01:00:00-03:00', '2026-09-21T06:00:00.123+02:00',
+    '2026-09-21T04:00Z', '2026-09-21T04:00:00.123456Z', '2026-09-21T01:00:00-0300']) {
+    const s = beginBlind(demoSession(), { seed: 0, now: valid });
+    assert.equal(s.randomization.assignedAt, valid);
+    assert.equal(lockAndReveal(s, 'A', '', valid).lockedAt, valid);
+  }
+  const s = beginBlind(demoSession(), { seed: 0, now: '2026-09-21T01:00:00-03:00' });
+  assert.throws(() => lockAndReveal(s, 'A', '', '2026-09-21T03:59:59Z'), /lock time/);
+  assert.equal(lockAndReveal(s, 'A', '', time).lockedAt, time);
+});
+test('lock chronology retains accepted timestamp precision beyond milliseconds', () => {
+  for (const assignedAt of ['2026-09-21T04:00:00.123456Z', '2026-09-21T04:00:00.0000001Z']) {
+    const s = beginBlind(demoSession(), { seed: 0, now: assignedAt });
+    const fraction = assignedAt.match(/\.(\d+)Z$/)[1];
+    const earlier = assignedAt.replace(fraction, (BigInt(fraction) - 1n).toString().padStart(fraction.length, '0'));
+    assert.equal(Date.parse(earlier), Date.parse(assignedAt), 'These instants differ below Date.parse precision.');
+    assert.throws(() => lockAndReveal(s, 'A', '', earlier), /lock time/);
+    const imported = JSON.parse(exportResult(result()));
+    imported.comparison.randomization.assignedAt = assignedAt;
+    imported.comparison.lockedAt = earlier;
+    assert.throws(() => importResult(JSON.stringify(imported)), /lock time/);
+    for (const equal of [assignedAt, assignedAt.replace('Z', '0+00:00'), assignedAt.replace('04:', '01:').replace('Z', '-0300')]) {
+      assert.equal(lockAndReveal(s, 'A', '', equal).lockedAt, equal);
+    }
+    for (const laterAt of ['2026-09-21T04:00:00.1234567Z', '2026-09-21T04:00:00.124Z', later]) {
+      assert.equal(lockAndReveal(s, 'A', '', laterAt).lockedAt, laterAt);
+    }
+  }
+});
 test('export is impossible during setup or blind comparison', () => {
   assert.throws(() => exportResult(demoSession())); assert.throws(() => exportResult(rated()));
 });
@@ -103,11 +159,43 @@ test('self-contained JSON roundtrip preserves full answers, ratings, mapping and
   assert.equal(exportResult(restored), json);
   assert.equal(parsed.assessment, 'human-self-report'); assert.equal('accuracyScore' in parsed, false);
 });
+test('maximum supported texts remain portable with JSON escaping and multibyte Unicode', () => {
+  for (const pattern of ['\u0000\u001f\n\t"\\', 'ação 漢字 🧪 \ud800']) {
+    const fill = length => pattern.repeat(Math.ceil(length / pattern.length)).slice(0, length);
+    const draft = emptySession();
+    draft.question = fill(LIMITS.question);
+    draft.inputs = [0, 1].map(() => ({ origin: fill(LIMITS.origin), text: fill(LIMITS.answer) }));
+    // Use both assignments and every verdict; export must not truncate either
+    // answer, the question, origins or the reason to meet the import ceiling.
+    for (const seed of [0, 1]) for (const verdict of ['A', 'B', 'tie', 'neither']) {
+      const locked = lockAndReveal(beginBlind(draft, { seed, now: time }), verdict, fill(LIMITS.note), later);
+      const json = exportResult(locked);
+      assert.ok(Buffer.byteLength(json, 'utf8') <= LIMITS.json);
+      assert.deepEqual(importResult(json), locked);
+      assert.equal(exportResult(importResult(json)), json);
+    }
+  }
+});
 test('tampered shuffle, invalid supplied ratings, wrong schema and malformed JSON are rejected', () => {
   const parsed = JSON.parse(exportResult(result()));
   parsed.comparison.randomization.order.reverse(); assert.throws(() => importResult(JSON.stringify(parsed)), /seed/);
   const invalid = result(); invalid.ratings.A.clarity = 9; assert.throws(() => validateSession(invalid));
   for (const json of ['{', '{}', 'null', '{"schema":"another-app"}', 'x'.repeat(LIMITS.json + 1)]) assert.throws(() => importResult(json));
+});
+test('the JSON import limit counts UTF-8 bytes, including multibyte padding', () => {
+  const data = JSON.parse(exportResult(result()));
+  data.extra = '界'.repeat(210000);
+  const oversized = JSON.stringify(data);
+  assert.ok(oversized.length < LIMITS.json);
+  assert.ok(Buffer.byteLength(oversized, 'utf8') > LIMITS.json);
+  assert.throws(() => importResult(oversized), /too large/);
+  for (const suffix of ['x', 'é', '界', '😀']) {
+    const base = JSON.stringify({ ...data, extra: suffix });
+    const exact = base + ' '.repeat(LIMITS.json - Buffer.byteLength(base, 'utf8'));
+    assert.equal(Buffer.byteLength(exact, 'utf8'), LIMITS.json);
+    assert.equal(importResult(exact).verdict, data.comparison.verdict);
+    assert.throws(() => importResult(exact + ' '), /too large/);
+  }
 });
 test('saved phase invariants are enforced and unknown fields do not enter state', () => {
   const setup = emptySession(); setup.verdict = 'A'; assert.throws(() => validateSession(setup));

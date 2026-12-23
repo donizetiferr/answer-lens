@@ -26,7 +26,11 @@ node scripts/serve.mjs
 
 Open `http://127.0.0.1:4173`. Use `PORT=4180 node scripts/serve.mjs` for a different local port; stop with Ctrl+C. The server serves only a fixed app-file allowlist, not the repository. Do not double-click `index.html`: browser modules need a local HTTP origin or HTTPS.
 
-After **Offline app ready**, the app shell is cached for later offline reloads on the same origin. This is separate from saving your comparison. A different browser/origin/port, browser eviction, or clearing site data can remove stored data or offline availability.
+The footer checks with the active worker that every app-shell asset is still cached before it reports **Offline app ready**. A missing/incomplete cache or an unanswered check reports **Offline cache unavailable**; keep the tab open and copy/export before leaving. The check runs on load, worker changes and returning to the tab. It is a snapshot, since browsers can evict cached data afterward.
+
+After **Offline app ready**, the app shell is cached for later offline reloads on the same origin. Each shell revision is tied to the shipped asset bytes, including the worker itself. A successful update replaces only this app’s previous shell cache; it preserves saved comparisons and other applications’ caches. Open work is never automatically reloaded. An interrupted shell download leaves the previous installed version usable. This is separate from saving your comparison. A different browser/origin/port, browser eviction, or clearing site data can remove stored data or offline availability.
+
+Installed pages use the complete cached revision until a new worker takes over. Installation bypasses the HTTP cache. If a cache lookup fails, the app requests the file online.
 
 ## Compare without filling out a questionnaire
 
@@ -48,7 +52,7 @@ Your **verdict is required**: prefer A, prefer B, call a tie, or choose neither.
 
 **Copy preferred answer** is available only for A or B, never for a tie or neither. It copies the complete selected answer. Synthetic demo answers receive an explicit synthetic prefix. Clipboard access happens only after your click. When permission is denied or the API is absent, the app exposes a labelled, selectable plain-text fallback; no remote service is used.
 
-**Export full result JSON** remains the complete portable record, including both answers and the recorded shuffle. **Open a saved JSON** reads locally, opens an already-revealed result and never silently enables saving. Both genuine v1 exports and v2 results with no, partial or full ratings are accepted under their respective contracts.
+**Export full result JSON** remains the complete portable record, including both answers and the recorded shuffle. **Open a saved JSON** reads locally, opens an already-revealed result and never silently enables saving. Both genuine v1 exports and v2 results with no, partial or full ratings are accepted under their respective contracts. Cancelling preserves your draft and lets you select the same file again. A file still being read cannot replace a later confirmation you opened.
 
 **Another pair for this question** asks for confirmation before replacing the result. Copy or export first. Cancelling changes nothing. Confirming retains **only the question**: no answers, origins, ratings, reason, verdict, demo flag, saving consent, timestamps or assignment carry over. A fresh assignment is recorded when the next pair begins. This is a new personal decision, not proof that a revised prompt or model is generally better.
 
@@ -93,11 +97,11 @@ node scripts/serve-prototype.mjs
 
 Open `http://127.0.0.1:4181/docs/design_refs/answer-lens/comparison.html` while that loopback-only server runs. Both entries support the actual local workflow. The preview has separate v2/v1 storage keys, a separate Web Lock and a scoped cache; it does not open the main application's saved comparison.
 
-After intentional runtime changes, `node scripts/sync-prototype.mjs --write` refreshes this same collection. The read-only check fails on drift and is included in the isolated Node gates. [Design documentation](docs/DESIGN.md) explains the exact adaptations; [round-3 evidence](docs/prototype-evidence.md) records full browser journeys and same-origin isolation. Earlier images and video remain unchanged; no new video or deployment is part of this round.
+After intentional runtime changes, `node scripts/sync-prototype.mjs --write` stamps the root offline revision and refreshes this same collection, including its separate shell revision. The read-only check fails on runtime or offline-revision drift and is included in the isolated Node gates. [Design documentation](docs/DESIGN.md) explains the exact adaptations; [round-3 evidence](docs/prototype-evidence.md) records full browser journeys and same-origin isolation. Earlier images and video remain unchanged; no new video or deployment is part of this round.
 
 ## Tests and evidence
 
-The pure gates and deterministic Node demo need **no installation, network, browser, server or child processes**:
+The isolated gates and deterministic Node demo need **no installation, network, browser, server or child processes**:
 
 ```sh
 node scripts/run-gates.mjs
@@ -106,15 +110,42 @@ node scripts/demo.mjs > result.json
 
 Each `test_file` in `buildsignal-gates.json` is directly runnable with Node; the gate runner imports them into its own process. `scripts/demo.mjs` is a deterministic executable Node program, not HTML. Its fixed seed, times and test ratings are illustrative.
 
+The isolated tests execute real app handlers with a minimal DOM substitute and controlled Web Locks, and real service workers in a Node VM. They check state, pending operations, import retries and preservation of other-tab data. They do not certify browser API behavior, native file pickers, layout or accessibility; actual browser checks remain separate. The loopback server suite checks both the main app and the isolated preview without requiring a browser.
+
+Storage reads in the app fixture are explicitly bound to its injected device storage, including initial restoration, legacy opening and conflict rechecks. Clipboard promises are controlled to check stale feedback and selected-text fallback. Worker lifecycle tests check precache-before-takeover ordering and cache cleanup by scope; they do not emulate native `Cache.addAll` atomicity, OS clipboard ordering or actual page control.
+
+The same fixture also executes the generated preview handlers with their own storage keys. Local cases cover delayed imports during a confirmation, quota and deletion failures, clearing optional ratings without clearing the verdict/reason, root/preview data isolation, and older clipboard completions after a restricted-viewer JSON export. The opaque-origin case checks application control flow; it does not emulate browser sandbox enforcement or native form behavior.
+
+Storage races also cover a deletion receipt arriving after a newer other-tab notice, changed saved bytes before the storage event arrives, replacement confirmations waiting for a lock, and unrelated local/session-storage events. These controlled schedules verify preservation of drafts, consent and saved records; they do not measure native browser event timing.
+
 Actual UI/server checks are separate. Playwright is pinned as a development-only dependency, and no browser binary is bundled:
 
 ```sh
 node --test tests/server.test.mjs
 PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm ci --ignore-scripts
-CHROME_PATH=/usr/bin/google-chrome npm run test:browser
-# All isolated, server and browser suites:
+npx --no-install playwright install --with-deps chromium
+npm run test:browser
+# Alternatively, use your already-installed Chrome:
+# CHROME_PATH=/path/to/chrome npm run test:browser
+# Node gates, server checks and the full Chromium suite:
 npm run test:all
 ```
+
+Pushes and pull requests run dependency-free gates and loopback server checks on Node 22 and 24, plus all Chromium journeys with the pinned Playwright browser on a hosted Ubuntu runner. The quality workflow has read-only repository permissions and does not deploy or upload artifacts.
+
+The separate essential-journey suite also runs on Firefox and WebKit Linux in CI. It checks hidden sources through verdict lock, clipboard-denied text, real JSON downloads/imports, question-only continuation, 320px layout, saving consent and an actual offline reload when the browser provides the required APIs. To reproduce it with the pinned browser binaries:
+
+```sh
+npx --no-install playwright install --with-deps firefox webkit
+BROWSER_ENGINE=firefox npm run test:portability
+BROWSER_ENGINE=webkit npm run test:portability
+# Optional equivalent contract check on Chromium:
+BROWSER_ENGINE=chromium npm run test:portability
+```
+
+The offline contract stops the temporary origin server and first requires a fresh, worker-blocked page to fail navigation; the saved, controlled page must then reload from its real cache. This avoids the [WebKit offline-emulation defect in Playwright 1.63](https://github.com/microsoft/playwright/issues/42775) without skipping offline coverage.
+
+These are Linux browser-engine checks. They do not certify the Safari application, Windows, physical mobile devices or a screen reader.
 
 Browser tests use isolated contexts and their own temporary loopback servers with teardown. They write synthetic-only captures and local receipts, not user data. Frozen v1 core/storage fixtures come from the prior commit and exercise real old validation/deletion behavior alongside v2; no compatibility repository is modified.
 

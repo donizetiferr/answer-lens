@@ -9,6 +9,7 @@ import * as previewStorage from '../docs/design_refs/answer-lens/src/storage.js'
 import { demoSession } from '../src/demo.js';
 import { beginBlind } from '../src/core.js';
 import { legacySession } from './fixtures/sessions.mjs';
+import { workerFixture } from './fixtures/worker.mjs';
 const read = path => readFile(join(ROOT, COLLECTION, path), 'utf8');
 const digest = text => createHash('sha256').update(text).digest('hex');
 class MemoryStorage {
@@ -92,4 +93,101 @@ test('preview offline shell includes every HTML entry and uses its own cache nam
   assert.match(sw, /answer-lens-preview-shell:/); assert.match(sw, /catalog-r3/);
   for (const entry of ['index.html', 'comparison.html', 'mobile.html', 'src/output.js']) assert.ok(sw.includes(`'./${entry}'`));
   assert.doesNotMatch(sw, /answer-lens-shell:|localStorage|\.clear\(/);
+});
+test('root and preview workers serve one installed revision even when the network changes', async () => {
+  for (const prefix of ['', `${COLLECTION}/`]) {
+    const scope = `https://answer-lens.example/${prefix}`;
+    const worker = await workerFixture(join(ROOT, prefix, 'sw.js'), scope);
+    const url = new URL('src/core.js', scope).href;
+    worker.entries.set(url, new Response('installed shell'));
+    assert.equal(await (await worker.request('src/core.js')).text(), 'installed shell');
+    assert.equal(worker.requests.length, 0);
+    worker.network = async () => { throw new TypeError('Offline'); };
+    assert.equal(await (await worker.request('src/core.js')).text(), 'installed shell');
+    assert.equal(await worker.request('private-result.json'), undefined);
+    assert.equal(await worker.request('src/core.js', 'POST'), undefined);
+    assert.equal(await worker.request('https://external.example/src/core.js'), undefined);
+    assert.equal(worker.requests.length, 0);
+  }
+});
+test('workers finish precaching before takeover and only remove obsolete caches in their own scope', async () => {
+  for (const preview of [false, true]) {
+    const directory = preview ? `${COLLECTION}/` : '';
+    const scope = `https://answer-lens.example/${directory}`;
+    const prefix = `${preview ? 'answer-lens-preview-shell' : 'answer-lens-shell'}:/${directory}:`;
+    const worker = await workerFixture(join(ROOT, directory, 'sw.js'), scope);
+    const obsolete = `${prefix}1.0.0`;
+    const unrelated = ['another-app:1', 'answer-lens-shell:/other-scope/:1',
+      preview ? 'answer-lens-shell:/:2.0.0' : `answer-lens-preview-shell:/${COLLECTION}/:2.0.0-catalog-r3-viewer`];
+    for (const name of [obsolete, ...unrelated]) worker.cacheNames.add(name);
+    let finishPrecache, started;
+    const precaching = new Promise(resolve => { started = resolve; });
+    worker.cache.addAll = paths => {
+      for (const request of paths) {
+        assert.equal(request.cache, 'reload');
+        worker.precached.push('./' + request.url.slice(scope.length));
+      }
+      started();
+      return new Promise(resolve => { finishPrecache = resolve; });
+    };
+    const install = worker.lifecycle('install'); await precaching;
+    assert.equal(worker.skipped, false, 'Takeover must not happen with an incomplete app shell.');
+    assert.equal(worker.claimed, false);
+    finishPrecache(); await install;
+    assert.equal(worker.skipped, true);
+    assert.deepEqual(worker.deleted, []);
+    for (const path of ['./', './index.html', './styles.css', './icon.svg', './src/app.js', './src/core.js', './src/storage.js', './src/demo.js', './src/output.js',
+      ...(preview ? ['./comparison.html', './mobile.html'] : [])]) assert.ok(worker.precached.includes(path), path);
+    assert.equal(worker.precached.length, preview ? 11 : 9);
+    await worker.lifecycle('activate');
+    assert.equal(worker.claimed, true);
+    assert.deepEqual(worker.deleted, [obsolete]);
+    for (const name of unrelated) assert.ok(worker.cacheNames.has(name), name);
+    assert.equal([...worker.cacheNames].filter(name => name.startsWith(prefix)).length, 1);
+  }
+});
+test('failed shell precaching never requests takeover or deletes the prior offline cache', async () => {
+  for (const directory of ['', `${COLLECTION}/`]) {
+    const worker = await workerFixture(join(ROOT, directory, 'sw.js'), `https://answer-lens.example/${directory}`);
+    worker.cacheNames.add('prior offline cache');
+    worker.cache.addAll = async () => { throw new Error('One shell file could not be cached'); };
+    await assert.rejects(worker.lifecycle('install'), /could not be cached/);
+    assert.equal(worker.skipped, false);
+    assert.equal(worker.claimed, false);
+    assert.deepEqual(worker.deleted, []);
+    assert.ok(worker.cacheNames.has('prior offline cache'));
+  }
+});
+test('HTTP errors never poison the offline shell and uncached errors stay errors', async () => {
+  for (const prefix of ['', `${COLLECTION}/`]) {
+    const scope = `https://answer-lens.example/${prefix}`;
+    const worker = await workerFixture(join(ROOT, prefix, 'sw.js'), scope);
+    const url = new URL('src/core.js', scope).href;
+    worker.entries.set(url, new Response('last good shell'));
+    for (const status of [404, 503]) {
+      worker.network = async () => new Response('server error', { status });
+      const fallback = await worker.request('src/core.js?reload=1');
+      assert.equal(fallback.status, 200);
+      assert.equal(await fallback.text(), 'last good shell');
+      assert.equal(await worker.entries.get(url).clone().text(), 'last good shell');
+      const uncached = await worker.request('styles.css');
+      assert.equal(uncached.status, status);
+      assert.equal(await uncached.text(), 'server error');
+    }
+    worker.network = async () => { throw new TypeError('Offline'); };
+    await assert.rejects(worker.request('styles.css'), /Offline/);
+  }
+});
+test('cache lookup failures cannot break an available online shell', async () => {
+  for (const prefix of ['', `${COLLECTION}/`]) {
+    const worker = await workerFixture(join(ROOT, prefix, 'sw.js'), `https://answer-lens.example/${prefix}`);
+    worker.cacheError = true;
+    assert.equal(await (await worker.request('index.html')).text(), 'current shell');
+    worker.cacheError = false;
+    worker.cache.match = async () => { throw new Error('Cache read denied'); };
+    worker.network = async () => new Response('server unavailable', { status: 503 });
+    assert.equal((await worker.request('index.html')).status, 503);
+    worker.network = async () => { throw new TypeError('Offline'); };
+    await assert.rejects(worker.request('index.html'), /Offline/);
+  }
 });
