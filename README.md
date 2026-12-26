@@ -158,3 +158,8 @@ Blind pairwise comparison is prior art, notably Chiang et al., *Chatbot Arena: A
 The narrower differentiation is a paste-first local worksheet: full-answer reading, an explicit personal verdict before source reveal, optional rather than compulsory scoring, readable takeaways, recorded assignment, and a safe next pair for the same question—not a leaderboard. See [differentiation](docs/differentiation.md).
 
 Copyright © 2026 Donizeti Ferreira. [MIT License](LICENSE).
+
+## Author
+
+Built by [Donizeti Ferreira](https://d7bots.com/en). I keep companies' operations running with software, automation and AI.
+
